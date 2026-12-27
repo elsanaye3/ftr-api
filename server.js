@@ -231,25 +231,6 @@ const server = http.createServer(async function (req, res) {
   return send(res, 404, { ok: false, error: 'not found' });
 });
 
-/* one-off maintenance: remove the self-test row, then this block is reverted */
-async function maintenance() {
-  try {
-    const cur = await readBoard();
-    const keep = cur.rows.filter(function (x) {
-      const a = rowOf(x);
-      return !(a && a.r === 'rb17c560e9941d3c9');
-    });
-    console.log('maintenance: ' + cur.rows.length + ' -> ' + keep.length);
-    if (keep.length !== cur.rows.length) {
-      await writeBoard({ v: 1, at: Date.now(), rows: keep });
-      console.log('maintenance: written');
-    }
-  } catch (e) {
-    console.log('maintenance failed: ' + e.message);
-  }
-}
-
 server.listen(PORT, function () {
   console.log('ftr board service on ' + PORT + ' ns=' + (MANTLE_NS || 'MISSING'));
-  maintenance();
 });
