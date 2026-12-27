@@ -1,0 +1,9 @@
+{
+  "name": "ftr-board-service",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Write-only score service for the FLIP THE RULE leaderboard",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}
