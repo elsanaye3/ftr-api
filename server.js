@@ -12,7 +12,7 @@ const MANTLE_NS = process.env.MANTLE_NS || '';
 const ENTRY = process.env.MANTLE_ENTRY || 'board';
 const STORE_URL = 'https://mantledb.sh/v2/' + MANTLE_NS + '/' + ENTRY;
 
-const VERSION = 6;
+const VERSION = 8;
 const LB_CEIL = 5000000;
 const LB_TOP = 10;
 const MAX_ROWS = 200;
@@ -126,33 +126,24 @@ function mergeRows(list, alias) {
     rows.push(a);
   });
 
-  const pidNames = Object.create(null);
-  rows.forEach(function (a) {
-    if (!a.p) return;
-    const ck = canonName(a.n, alias);
-    (pidNames[a.p] || (pidNames[a.p] = Object.create(null)))[ck] = true;
-  });
-  const owners = function (ck) { return Object.keys(pidNames).filter(function (p) { return pidNames[p][ck]; }); };
-
+  /* A row is either a player id's row or a name-keyed row from before ids
+     existed. The two never merge: a name alone cannot prove that a stored
+     score belongs to whoever just typed it, and a wrong guess hands someone a
+     score they never earned. */
   const groups = Object.create(null);
   const out = [];
   rows.forEach(function (a) {
-    let k;
-    if (a.p) {
-      k = 'p:' + a.p;
-    } else {
-      const ck = canonName(a.n, alias);
-      const who = owners(ck);
-      k = who.length === 1 ? 'p:' + who[0] : 'n:' + ck;
-    }
+    const k = a.p ? 'p:' + a.p : 'n:' + canonName(a.n, alias);
     const g = groups[k];
     if (!g) {
       groups[k] = { n: a.n, s: a.s, t: a.t || 0, r: a.r, p: a.p || '' };
       out.push(groups[k]);
       return;
     }
-    if ((a.t || 0) > (g.t || 0)) { g.n = a.n; g.t = a.t || 0; }
-    if (a.s > g.s) { g.s = a.s; g.r = a.r; }
+    /* A row's name belongs to the score it holds: it only changes when that
+       player actually beats the score. A later run under a new name that does
+       not beat it must not relabel an older result. */
+    if (a.s > g.s) { g.s = a.s; g.r = a.r; g.n = a.n; g.t = a.t || 0; }
     if (!g.p && a.p) g.p = a.p;
   });
   return out.sort(function (x, y) { return y.s - x.s || (x.t || 0) - (y.t || 0); });
@@ -255,6 +246,25 @@ const MIGRATIONS = [
         else keep.push(a);
       });
       return { al: cur.al, rows: keep, info: { dropped: drop } };
+    }
+  },
+  {
+    v: 3,
+    name: 'take back the old row a new player inherited',
+    run: function (cur) {
+      /* These rows existed before browsers sent a player id, so an id on one of
+         them was attached by the old name-matching rule, not earned. The value
+         is the name the row was scored under. */
+      const INHERITED = { 'r3fe57f71677f1d20': 'لاعب' };
+      const rows = cur.rows.map(rowOf).filter(Boolean);
+      const fixed = [];
+      rows.forEach(function (a) {
+        if (!a.p || !Object.prototype.hasOwnProperty.call(INHERITED, a.r)) return;
+        fixed.push(a.n + ' ' + a.s + ' (' + a.r + ') -> ' + INHERITED[a.r]);
+        a.p = '';
+        a.n = INHERITED[a.r];
+      });
+      return { al: cur.al, rows: rows, info: { unstuck: fixed } };
     }
   }
 ];
