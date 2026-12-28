@@ -12,14 +12,24 @@ const MANTLE_NS = process.env.MANTLE_NS || '';
 const ENTRY = process.env.MANTLE_ENTRY || 'board';
 const STORE_URL = 'https://mantledb.sh/v2/' + MANTLE_NS + '/' + ENTRY;
 
+const VERSION = 2;
 const LB_CEIL = 5000000;
 const LB_TOP = 10;
 const MAX_ROWS = 200;
-const RATE = 250;                       // max points per second of session time
-const GRACE = 500;                      // points allowed before any time passed
-const SESSION_TTL = 6 * 3600 * 1000;    // a session token lives 6 hours
+/* One correct answer is worth 100 + round(timer_ms / 1000) * 25 points and the
+   longest timer is 10s, so an answer is worth at most 350 points. The page then
+   waits 380ms before the next challenge, so no run can score faster than one
+   answer per 0.38s. The previous flat 250 points/second sat below that ceiling
+   and rejected real runs: 105,475 points is 302 answers, which a fast player
+   finishes well inside the 420s of session time 250/s demanded. */
+const MAX_PTS_PER_ANSWER = 350;
+const MIN_ANSWER_MS = 380;
+const RATE = Math.ceil((MAX_PTS_PER_ANSWER * 1000) / MIN_ANSWER_MS); // 922 points per second
+const GRACE = 500; // points allowed before any time passed
+const SESSION_TTL = 6 * 3600 * 1000; // a session token lives 6 hours
 const BODY_MAX = 4096;
-const IP_LIMIT = 40;                    // submissions per IP per hour
+const IP_LIMIT = 40; // submissions per IP per hour
+const PID_RE = /^[A-Za-z0-9_-]{10,64}$/; // a browser's own player id
 
 const HMAC_KEY = crypto.createHash('sha256').update('ftr-session-v1|' + MANTLE_KEY).digest();
 
@@ -62,6 +72,12 @@ function cleanName(v) {
   return s || 'لاعب';
 }
 function keyOf(n) { return cleanName(n).toLowerCase(); }
+/* A board may carry an alias table: typed-name key -> the key it belongs to, so
+   one player who types their name two ways keeps a single row. */
+function canonName(n, alias) {
+  const k = keyOf(n);
+  return (alias && Object.prototype.hasOwnProperty.call(alias, k)) ? alias[k] : k;
+}
 function rowOf(o) {
   if (!o || typeof o !== 'object') return null;
   const s = typeof o.s === 'number' ? Math.round(o.s) : NaN;
@@ -70,10 +86,20 @@ function rowOf(o) {
     n: cleanName(o.n),
     s: s,
     t: typeof o.t === 'number' && o.t > 0 ? o.t : 0,
-    r: typeof o.r === 'string' ? o.r.slice(0, 40) : ''
+    r: typeof o.r === 'string' ? o.r.slice(0, 40) : '',
+    p: typeof o.p === 'string' && PID_RE.test(o.p) ? o.p : ''
   };
 }
-function mergeRows(list) {
+function packRow(a) {
+  const o = { n: a.n, s: a.s, t: a.t, r: a.r };
+  if (a.p) o.p = a.p;
+  return o;
+}
+/* One row per player. A row belongs to a browser's player id when it has one;
+   rows written before ids existed (or from a browser that stores nothing) are
+   joined to that id when exactly one id has used their name. The stored score
+   is always the best the player ever reached, never the last run. */
+function mergeRows(list, alias) {
   const byId = Object.create(null);
   const rows = [];
   list.forEach(function (raw) {
@@ -82,21 +108,41 @@ function mergeRows(list) {
     const id = a.r ? 'r:' + a.r : '';
     if (id && byId[id]) {
       const cur = byId[id];
-      if ((a.t || 0) >= (cur.t || 0)) { cur.n = a.n; cur.s = a.s; cur.t = a.t; cur.r = a.r; }
+      if ((a.t || 0) >= (cur.t || 0)) { cur.n = a.n; cur.s = a.s; cur.t = a.t; cur.r = a.r; cur.p = a.p || cur.p; }
       return;
     }
     if (id) byId[id] = a;
     rows.push(a);
   });
-  const byName = Object.create(null);
+
+  const pidNames = Object.create(null);
+  rows.forEach(function (a) {
+    if (!a.p) return;
+    const ck = canonName(a.n, alias);
+    (pidNames[a.p] || (pidNames[a.p] = Object.create(null)))[ck] = true;
+  });
+  const owners = function (ck) { return Object.keys(pidNames).filter(function (p) { return pidNames[p][ck]; }); };
+
+  const groups = Object.create(null);
   const out = [];
   rows.forEach(function (a) {
-    const k = keyOf(a.n);
-    const cur = byName[k];
-    if (!cur) { byName[k] = a; out.push(a); return; }
-    if (a.s > cur.s || (a.s === cur.s && (a.t || 0) > (cur.t || 0))) {
-      cur.n = a.n; cur.s = a.s; cur.t = a.t; cur.r = a.r;
+    let k;
+    if (a.p) {
+      k = 'p:' + a.p;
+    } else {
+      const ck = canonName(a.n, alias);
+      const who = owners(ck);
+      k = who.length === 1 ? 'p:' + who[0] : 'n:' + ck;
     }
+    const g = groups[k];
+    if (!g) {
+      groups[k] = { n: a.n, s: a.s, t: a.t || 0, r: a.r, p: a.p || '' };
+      out.push(groups[k]);
+      return;
+    }
+    if ((a.t || 0) > (g.t || 0)) { g.n = a.n; g.t = a.t || 0; }
+    if (a.s > g.s) { g.s = a.s; g.r = a.r; }
+    if (!g.p && a.p) g.p = a.p;
   });
   return out.sort(function (x, y) { return y.s - x.s || (x.t || 0) - (y.t || 0); });
 }
@@ -108,15 +154,34 @@ function serial(fn) {
   return p;
 }
 
+function aliasOf(j) {
+  const out = Object.create(null);
+  if (j && j.al && typeof j.al === 'object' && !Array.isArray(j.al)) {
+    Object.keys(j.al).forEach(function (k) {
+      const v = j.al[k];
+      if (typeof k === 'string' && k && typeof v === 'string' && v && v !== k) {
+        out[k.slice(0, 14)] = v.slice(0, 14);
+      }
+    });
+  }
+  return out;
+}
+
 async function readBoard() {
   const r = await fetch(STORE_URL, {
     headers: { 'X-Mantle-Key': MANTLE_KEY },
     cache: 'no-store'
   });
-  if (r.status === 404) return { v: 1, at: 0, rows: [] };
+  if (r.status === 404) return { v: 1, at: 0, al: Object.create(null), fx: 0, rows: [] };
   if (!r.ok) throw new Error('store read ' + r.status);
   const j = await r.json();
-  return { v: 1, at: (j && typeof j.at === 'number' && j.at) || 0, rows: (j && Array.isArray(j.rows)) ? j.rows : [] };
+  return {
+    v: 1,
+    at: (j && typeof j.at === 'number' && j.at) || 0,
+    al: aliasOf(j),
+    fx: (j && typeof j.fx === 'number' && j.fx) || 0,
+    rows: (j && Array.isArray(j.rows)) ? j.rows : []
+  };
 }
 async function writeBoard(obj) {
   const r = await fetch(STORE_URL, {
@@ -125,6 +190,35 @@ async function writeBoard(obj) {
     body: JSON.stringify(obj)
   });
   if (!r.ok) throw new Error('store write ' + r.status);
+}
+
+/* One-time repair of rows saved before ids existed. It runs from this constant,
+   never from a request: no client can ask for a score, and the board carries a
+   marker so it never runs twice. */
+const REPAIR_VERSION = 1;
+const REPAIR_ALIAS = { 'moaz elsayed': 'moaaz elsayed' };
+const REPAIR = { key: 'moaaz elsayed', name: 'Moaaz Elsayed', score: 105475 };
+
+async function repairBoard() {
+  const cur = await readBoard();
+  if (cur.fx >= REPAIR_VERSION) return { skipped: true, fx: cur.fx };
+  const alias = Object.assign(Object.create(null), cur.al, REPAIR_ALIAS);
+  const rows = cur.rows.map(rowOf).filter(Boolean);
+  const mine = rows.filter(function (a) { return canonName(a.n, alias) === REPAIR.key; });
+  const rest = rows.filter(function (a) { return canonName(a.n, alias) !== REPAIR.key; });
+  const latest = mine.slice().sort(function (x, y) { return (y.t || 0) - (x.t || 0); })[0];
+  const best = mine.reduce(function (m, a) { return a.s > m ? a.s : m; }, REPAIR.score);
+  const keep = {
+    n: REPAIR.name,
+    s: best,
+    t: Date.now(),
+    r: 'repair-moaz-' + best,
+    p: (latest && latest.p) || ''
+  };
+  const merged = mergeRows(rest.concat([keep]), alias).slice(0, MAX_ROWS).map(packRow);
+  await writeBoard({ v: 1, at: Date.now(), al: alias, fx: REPAIR_VERSION, rows: merged });
+  console.log('repair v' + REPAIR_VERSION + ': merged ' + mine.length + ' row(s) into one at ' + best + ', board now ' + merged.length + ' rows');
+  return { skipped: false, merged: mine.length, score: best, rows: merged.length };
 }
 
 const hits = new Map();
@@ -180,7 +274,7 @@ const server = http.createServer(async function (req, res) {
   }
 
   if (req.method === 'GET' && (path === '/api/health' || path === '/')) {
-    return send(res, 200, { ok: true, t: Date.now(), ready: Boolean(MANTLE_KEY && MANTLE_NS) });
+    return send(res, 200, { ok: true, t: Date.now(), ready: Boolean(MANTLE_KEY && MANTLE_NS), v: VERSION });
   }
 
   if (req.method === 'POST' && path === '/api/session') {
@@ -210,16 +304,25 @@ const server = http.createServer(async function (req, res) {
     }
     if (!ipAllowed(ip)) return send(res, 429, { ok: false, error: 'too many' });
 
-    const row = { n: cleanName(body.n), s: score, t: now, r: 'r' + crypto.randomBytes(8).toString('hex') };
+    const pid = typeof body.p === 'string' && PID_RE.test(body.p) ? body.p : '';
+    const row = {
+      n: cleanName(body.n),
+      s: score,
+      t: now,
+      r: 'r' + crypto.randomBytes(8).toString('hex'),
+      p: pid
+    };
 
     try {
       const result = await serial(async function () {
         const cur = await readBoard();
-        const rows = mergeRows(cur.rows.concat([row]));
+        const rows = mergeRows(cur.rows.concat([row]), cur.al);
         const trimmed = rows.slice(0, MAX_ROWS);
-        const idx = trimmed.findIndex(function (x) { return x.r === row.r; });
+        const idx = trimmed.findIndex(function (x) {
+          return x.r === row.r || (pid && x.p === pid);
+        });
         const rank = idx >= 0 ? idx + 1 : 0;
-        await writeBoard({ v: 1, at: Date.now(), rows: trimmed });
+        await writeBoard({ v: 1, at: Date.now(), al: cur.al, fx: cur.fx, rows: trimmed.map(packRow) });
         return { rank: rank, total: trimmed.length };
       });
       return send(res, 200, { ok: true, rank: result.rank, total: result.total, r: row.r });
@@ -232,5 +335,13 @@ const server = http.createServer(async function (req, res) {
 });
 
 server.listen(PORT, function () {
-  console.log('ftr board service on ' + PORT + ' ns=' + (MANTLE_NS || 'MISSING'));
+  console.log('ftr board service v' + VERSION + ' on ' + PORT + ' ns=' + (MANTLE_NS || 'MISSING') + ' rate=' + RATE);
+  (function attempt(left) {
+    repairBoard()
+      .then(function (r) { console.log('repair: ' + JSON.stringify(r)); })
+      .catch(function (e) {
+        console.log('repair failed: ' + (e && e.message));
+        if (left > 0) setTimeout(function () { attempt(left - 1); }, 5000);
+      });
+  })(3);
 });
