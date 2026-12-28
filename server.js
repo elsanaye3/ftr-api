@@ -12,7 +12,7 @@ const MANTLE_NS = process.env.MANTLE_NS || '';
 const ENTRY = process.env.MANTLE_ENTRY || 'board';
 const STORE_URL = 'https://mantledb.sh/v2/' + MANTLE_NS + '/' + ENTRY;
 
-const VERSION = 3;
+const VERSION = 5;
 const LB_CEIL = 5000000;
 const LB_TOP = 10;
 const MAX_ROWS = 200;
@@ -30,6 +30,17 @@ const SESSION_TTL = 6 * 3600 * 1000; // a session token lives 6 hours
 const BODY_MAX = 4096;
 const IP_LIMIT = 40; // submissions per IP per hour
 const PID_RE = /^[A-Za-z0-9_-]{10,64}$/; // a browser's own player id
+
+/* Public chat: one small entry next to the board, written only through this
+   service. The oldest messages fall off the end; nothing here is trusted, so
+   text is escaped on render and HTML is refused outright. */
+const CHAT_ENTRY = process.env.MANTLE_ENTRY_CHAT || 'chat';
+const CHAT_URL = 'https://mantledb.sh/v2/' + MANTLE_NS + '/' + CHAT_ENTRY;
+const CHAT_MAX = 120;        // stored messages; the oldest are dropped
+const CHAT_LEN = 200;        // characters in one message
+const CHAT_ADMIN = process.env.CHAT_ADMIN_KEY || '';
+const CHAT_IP_MINUTE = 5;    // messages per IP per minute
+const CHAT_IP_HOUR = 60;     // messages per IP per hour
 
 const HMAC_KEY = crypto.createHash('sha256').update('ftr-session-v1|' + MANTLE_KEY).digest();
 
@@ -213,6 +224,7 @@ const MIGRATIONS = [
     run: function (cur) {
       const alias = Object.assign(Object.create(null), cur.al, REPAIR_ALIAS);
       const rows = cur.rows.map(rowOf).filter(Boolean);
+      if (!rows.length) return { al: alias, rows: [], info: { skipped: 'empty board' } };
       const mine = rows.filter(function (a) { return canonName(a.n, alias) === REPAIR.key; });
       const rest = rows.filter(function (a) { return canonName(a.n, alias) !== REPAIR.key; });
       const latest = mine.slice().sort(function (x, y) { return (y.t || 0) - (x.t || 0); })[0];
@@ -261,6 +273,96 @@ async function migrate() {
     cur = await readBoard();
   }
   return { applied: done, fx: cur.fx };
+}
+
+function cleanChat(v) {
+  return String(v == null ? '' : v)
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function chatRow(o) {
+  if (!o || typeof o !== 'object') return null;
+  const i = typeof o.i === 'number' ? Math.round(o.i) : NaN;
+  if (!isFinite(i) || i < 1) return null;
+  const m = cleanChat(o.m);
+  if (!m) return null;
+  const row = {
+    i: i,
+    n: cleanName(o.n),
+    m: m.slice(0, CHAT_LEN),
+    t: typeof o.t === 'number' && o.t > 0 ? o.t : 0
+  };
+  if (o.sys === true) row.sys = true;
+  return row;
+}
+
+async function readChat() {
+  const r = await fetch(CHAT_URL, {
+    headers: { 'X-Mantle-Key': MANTLE_KEY },
+    cache: 'no-store'
+  });
+  if (r.status === 404) return { v: 1, at: 0, next: 1, msgs: [] };
+  if (!r.ok) throw new Error('chat read ' + r.status);
+  const j = await r.json();
+  const raw = (j && Array.isArray(j.msgs)) ? j.msgs : [];
+  const msgs = raw.map(chatRow).filter(Boolean);
+  const last = msgs.length ? msgs[msgs.length - 1].i : 0;
+  const next = (j && typeof j.next === 'number' && j.next > last) ? j.next : last + 1;
+  return {
+    v: 1,
+    at: (j && typeof j.at === 'number' && j.at) || 0,
+    next: next,
+    msgs: msgs.slice(-CHAT_MAX)
+  };
+}
+async function writeChat(c) {
+  const r = await fetch(CHAT_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Mantle-Key': MANTLE_KEY },
+    body: JSON.stringify(c)
+  });
+  if (!r.ok) throw new Error('chat write ' + r.status);
+}
+
+async function appendChat(name, text, sys) {
+  const c = await readChat();
+  const row = { i: c.next, n: name, m: text, t: Date.now() };
+  if (sys) row.sys = true;
+  const msgs = c.msgs.concat([row]).slice(-CHAT_MAX);
+  await writeChat({ v: 1, at: Date.now(), next: row.i + 1, msgs: msgs });
+  return row;
+}
+
+function num(v) { return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
+/* One short line in the chat when a run actually changes the top of the board:
+   a new best that moves the player up, and only inside the top ten. */
+async function announce(name, score, rank, prevRank, passed, hadRow) {
+  if (!rank || rank > 10) return null;
+  if (hadRow && !(prevRank > rank)) return null;
+  let text;
+  if (rank === 1) text = '👑 ' + name + ' كسر الرقم وبقى رقم ١ — ' + num(score) + ' نقطة';
+  else if (!hadRow) text = '🔥 ' + name + ' دخل البورد على رقم ' + rank + ' — ' + num(score) + ' نقطة';
+  else if (passed) text = '⚡ ' + name + ' عدّى ' + passed + ' وبقى رقم ' + rank + ' — ' + num(score) + ' نقطة';
+  else return null;
+  return appendChat('النظام', text, true);
+}
+
+const chatHits = new Map();
+function chatAllowed(ip) {
+  const now = Date.now();
+  const arr = (chatHits.get(ip) || []).filter(function (t) { return now - t < 3600 * 1000; });
+  const minute = arr.filter(function (t) { return now - t < 60 * 1000; }).length;
+  if (minute >= CHAT_IP_MINUTE || arr.length >= CHAT_IP_HOUR) {
+    chatHits.set(ip, arr);
+    return false;
+  }
+  arr.push(now);
+  chatHits.set(ip, arr);
+  if (chatHits.size > 5000) chatHits.clear();
+  return true;
 }
 
 const hits = new Map();
@@ -316,7 +418,7 @@ const server = http.createServer(async function (req, res) {
   }
 
   if (req.method === 'GET' && (path === '/api/health' || path === '/')) {
-    return send(res, 200, { ok: true, t: Date.now(), ready: Boolean(MANTLE_KEY && MANTLE_NS), v: VERSION });
+    return send(res, 200, { ok: true, t: Date.now(), ready: Boolean(MANTLE_KEY && MANTLE_NS), v: VERSION, chat: Boolean(CHAT_ADMIN) });
   }
 
   if (req.method === 'POST' && path === '/api/session') {
@@ -358,6 +460,11 @@ const server = http.createServer(async function (req, res) {
     try {
       const result = await serial(async function () {
         const cur = await readBoard();
+        const before = mergeRows(cur.rows, cur.al);
+        const prevIdx = before.findIndex(function (x) {
+          return (pid && x.p === pid) || (!pid && keyOf(x.n) === keyOf(row.n));
+        });
+        const prevRow = prevIdx >= 0 ? before[prevIdx] : null;
         const rows = mergeRows(cur.rows.concat([row]), cur.al);
         const trimmed = rows.slice(0, MAX_ROWS);
         const idx = trimmed.findIndex(function (x) {
@@ -365,9 +472,93 @@ const server = http.createServer(async function (req, res) {
         });
         const rank = idx >= 0 ? idx + 1 : 0;
         await writeBoard({ v: 1, at: Date.now(), al: cur.al, fx: cur.fx, rows: trimmed.map(packRow) });
+        if (!prevRow || score > prevRow.s) {
+          const next = trimmed[rank];
+          try {
+            await announce(
+              row.n,
+              Math.max(score, prevRow ? prevRow.s : 0),
+              rank,
+              prevRow ? prevIdx + 1 : 0,
+              next ? next.n : '',
+              Boolean(prevRow)
+            );
+          } catch (e) { /* the chat must never break a score */ }
+        }
         return { rank: rank, total: trimmed.length };
       });
       return send(res, 200, { ok: true, rank: result.rank, total: result.total, r: row.r });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: 'store' });
+    }
+  }
+
+  if (req.method === 'GET' && path === '/api/chat') {
+    let since = 0;
+    try { since = Math.max(0, parseInt(new URL(req.url, 'http://x').searchParams.get('since') || '0', 10) || 0); } catch (e) { since = 0; }
+    try {
+      const c = await readChat();
+      const msgs = c.msgs.filter(function (m) { return m.i > since; }).slice(-60);
+      return send(res, 200, { ok: true, msgs: msgs, next: c.next, at: c.at });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: 'store' });
+    }
+  }
+
+  if (req.method === 'POST' && path === '/api/chat') {
+    if (!MANTLE_KEY || !MANTLE_NS) return send(res, 503, { ok: false, error: 'not configured' });
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    let raw;
+    try { raw = await readBody(req); } catch (e) { return send(res, 413, { ok: false, error: 'too large' }); }
+    let body;
+    try { body = JSON.parse(raw); } catch (e) { return send(res, 400, { ok: false, error: 'bad json' }); }
+    if (!body || typeof body !== 'object') return send(res, 400, { ok: false, error: 'bad body' });
+    if (!verifyToken(body.sid)) return send(res, 401, { ok: false, error: 'no session' });
+
+    const text = typeof body.m === 'string' ? body.m : '';
+    if (/[<>]/.test(text)) return send(res, 400, { ok: false, error: 'no html' });
+    const m = cleanChat(text);
+    if (!m) return send(res, 400, { ok: false, error: 'empty' });
+    if (m.length > CHAT_LEN) return send(res, 400, { ok: false, error: 'too long' });
+    if (!chatAllowed(ip)) return send(res, 429, { ok: false, error: 'too many' });
+
+    try {
+      const msg = await serial(async function () {
+        const c = await readChat();
+        const row = { i: c.next, n: cleanName(body.n), m: m, t: Date.now() };
+        const msgs = c.msgs.concat([row]).slice(-CHAT_MAX);
+        await writeChat({ v: 1, at: Date.now(), next: row.i + 1, msgs: msgs });
+        return row;
+      });
+      return send(res, 200, { ok: true, msg: msg });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: 'store' });
+    }
+  }
+
+  if (req.method === 'POST' && path === '/api/chat/delete') {
+    if (!CHAT_ADMIN) return send(res, 503, { ok: false, error: 'no admin key' });
+    let raw;
+    try { raw = await readBody(req); } catch (e) { return send(res, 413, { ok: false, error: 'too large' }); }
+    let body;
+    try { body = JSON.parse(raw); } catch (e) { return send(res, 400, { ok: false, error: 'bad json' }); }
+    if (!body || typeof body !== 'object') return send(res, 400, { ok: false, error: 'bad body' });
+    const given = Buffer.from(typeof body.k === 'string' ? body.k : '', 'utf8');
+    const want = Buffer.from(CHAT_ADMIN, 'utf8');
+    if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+      return send(res, 401, { ok: false, error: 'no admin' });
+    }
+    const id = typeof body.i === 'number' ? Math.round(body.i) : NaN;
+    if (!isFinite(id) || id < 1) return send(res, 400, { ok: false, error: 'bad id' });
+    try {
+      const out = await serial(async function () {
+        const c = await readChat();
+        const msgs = c.msgs.filter(function (x) { return x.i !== id; });
+        const removed = msgs.length !== c.msgs.length;
+        if (removed) await writeChat({ v: 1, at: Date.now(), next: c.next, msgs: msgs });
+        return { removed: removed, left: msgs.length };
+      });
+      return send(res, 200, { ok: true, removed: out.removed, left: out.left });
     } catch (e) {
       return send(res, 502, { ok: false, error: 'store' });
     }
