@@ -12,7 +12,7 @@ const MANTLE_NS = process.env.MANTLE_NS || '';
 const ENTRY = process.env.MANTLE_ENTRY || 'board';
 const STORE_URL = 'https://mantledb.sh/v2/' + MANTLE_NS + '/' + ENTRY;
 
-const VERSION = 5;
+const VERSION = 6;
 const LB_CEIL = 5000000;
 const LB_TOP = 10;
 const MAX_ROWS = 200;
@@ -462,13 +462,14 @@ const server = http.createServer(async function (req, res) {
         const cur = await readBoard();
         const before = mergeRows(cur.rows, cur.al);
         const prevIdx = before.findIndex(function (x) {
-          return (pid && x.p === pid) || (!pid && keyOf(x.n) === keyOf(row.n));
+          return (pid && x.p === pid) || (!pid && canonName(x.n, cur.al) === canonName(row.n, cur.al));
         });
         const prevRow = prevIdx >= 0 ? before[prevIdx] : null;
         const rows = mergeRows(cur.rows.concat([row]), cur.al);
         const trimmed = rows.slice(0, MAX_ROWS);
         const idx = trimmed.findIndex(function (x) {
-          return x.r === row.r || (pid && x.p === pid);
+          return x.r === row.r || (pid && x.p === pid) ||
+            canonName(x.n, cur.al) === canonName(row.n, cur.al);
         });
         const rank = idx >= 0 ? idx + 1 : 0;
         await writeBoard({ v: 1, at: Date.now(), al: cur.al, fx: cur.fx, rows: trimmed.map(packRow) });
