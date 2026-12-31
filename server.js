@@ -12,7 +12,7 @@ const MANTLE_NS = process.env.MANTLE_NS || '';
 const ENTRY = process.env.MANTLE_ENTRY || 'board';
 const STORE_URL = 'https://mantledb.sh/v2/' + MANTLE_NS + '/' + ENTRY;
 
-const VERSION = 9;
+const VERSION = 10;
 const LB_CEIL = 5000000;
 const LB_TOP = 10;
 const MAX_ROWS = 200;
@@ -153,6 +153,52 @@ function mergeRows(list, alias) {
     if (!g.p && a.p) g.p = a.p;
   });
   return out.sort(function (x, y) { return y.s - x.s || (x.t || 0) - (y.t || 0); });
+}
+
+function displayBoardRows(list) {
+  const byRowId = Object.create(null);
+  const deduped = [];
+  list.forEach(function (raw) {
+    const a = rowOf(raw);
+    if (!a) return;
+    const key = a.r ? 'r:' + a.r : '';
+    const existing = key ? byRowId[key] : null;
+    if (existing) {
+      if (a.p && existing.pids.indexOf(a.p) < 0) existing.pids.push(a.p);
+      if ((a.t || 0) >= (existing.t || 0)) {
+        existing.n = a.n;
+        existing.s = a.s;
+        existing.t = a.t;
+        existing.r = a.r;
+      }
+      return;
+    }
+    a.pids = a.p ? [a.p] : [];
+    if (key) byRowId[key] = a;
+    deduped.push(a);
+  });
+
+  const byName = Object.create(null);
+  const visible = [];
+  deduped.forEach(function (a) {
+    const key = keyOf(a.n);
+    const existing = byName[key];
+    if (!existing) {
+      byName[key] = a;
+      visible.push(a);
+      return;
+    }
+    a.pids.forEach(function (pid) {
+      if (existing.pids.indexOf(pid) < 0) existing.pids.push(pid);
+    });
+    if (a.s > existing.s || (a.s === existing.s && (a.t || 0) > (existing.t || 0))) {
+      existing.n = a.n;
+      existing.s = a.s;
+      existing.t = a.t;
+      existing.r = a.r;
+    }
+  });
+  return visible.sort(function (a, b) { return b.s - a.s || (a.t || 0) - (b.t || 0); });
 }
 
 let chain = Promise.resolve();
@@ -600,6 +646,72 @@ const server = http.createServer(async function (req, res) {
         return row;
       });
       return send(res, 200, { ok: true, msg: msg });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: 'store' });
+    }
+  }
+
+  /* Owner-only one-row rename. Expected name, score and rank prevent a stale or ambiguous edit. */
+  if (req.method === 'POST' && path === '/api/admin/rename') {
+    if (!CHAT_ADMIN) return send(res, 503, { ok: false, error: 'no admin key' });
+    let raw;
+    try { raw = await readBody(req); } catch (e) { return send(res, 413, { ok: false, error: 'too large' }); }
+    let body;
+    try { body = JSON.parse(raw); } catch (e) { return send(res, 400, { ok: false, error: 'bad json' }); }
+    if (!body || typeof body !== 'object') return send(res, 400, { ok: false, error: 'bad body' });
+    const given = Buffer.from(typeof body.k === 'string' ? body.k : '', 'utf8');
+    const want = Buffer.from(CHAT_ADMIN, 'utf8');
+    if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+      return send(res, 401, { ok: false, error: 'no admin' });
+    }
+    const pid = typeof body.p === 'string' && PID_RE.test(body.p) ? body.p : '';
+    const expectedNameRaw = typeof body.old === 'string' ? body.old.trim() : '';
+    const expectedName = expectedNameRaw ? cleanName(expectedNameRaw) : '';
+    const expectedScore = Number.isSafeInteger(body.s) ? body.s : NaN;
+    const expectedRank = Number.isSafeInteger(body.rank) ? body.rank : NaN;
+    const name = typeof body.n === 'string' ? cleanName(body.n) : 'لاعب';
+    if (!pid) return send(res, 400, { ok: false, error: 'bad player id' });
+    if (!expectedName || !expectedNameRaw || !Number.isSafeInteger(expectedScore) || expectedScore < 1 || expectedScore > LB_CEIL ||
+        !Number.isSafeInteger(expectedRank) || expectedRank < 1 || expectedRank > MAX_ROWS) {
+      return send(res, 400, { ok: false, error: 'bad expected row' });
+    }
+    if (keyOf(name) === 'لاعب') return send(res, 400, { ok: false, error: 'placeholder name' });
+
+    try {
+      const out = await serial(async function () {
+        const cur = await readBoard();
+        const rows = Array.isArray(cur.rows) ? cur.rows.slice() : [];
+        const matches = [];
+        rows.forEach(function (rawRow, index) {
+          const row = rowOf(rawRow);
+          if (row && row.p === pid) matches.push({ index: index, raw: rawRow, row: row });
+        });
+        if (matches.length !== 1) return { ok: false, error: 'row missing or duplicated' };
+
+        const target = matches[0];
+        const before = displayBoardRows(rows);
+        const beforeIndex = before.findIndex(function (row) { return row.pids.indexOf(pid) >= 0; });
+        const beforeRank = beforeIndex + 1;
+        if (keyOf(target.row.n) !== keyOf(expectedName) || target.row.s !== expectedScore || beforeRank !== expectedRank) {
+          return { ok: false, error: 'row changed' };
+        }
+        if (keyOf(target.row.n) === keyOf(name)) {
+          return { ok: true, changed: false, name: target.row.n, score: target.row.s, rank: beforeRank, total: rows.length };
+        }
+
+        rows[target.index] = Object.assign({}, target.raw, { n: name });
+        const after = displayBoardRows(rows);
+        const afterIndex = after.findIndex(function (row) { return row.pids.indexOf(pid) >= 0; });
+        const afterRow = afterIndex >= 0 ? after[afterIndex] : null;
+        const afterRank = afterIndex + 1;
+        if (!afterRow || afterRank !== beforeRank || afterRow.s !== target.row.s) {
+          return { ok: false, error: 'rank or score changed' };
+        }
+        await writeBoard({ v: 1, at: Date.now(), al: cur.al, fx: cur.fx, rows: rows });
+        return { ok: true, changed: true, name: afterRow.n, score: afterRow.s, rank: afterRank, total: rows.length };
+      });
+      if (!out.ok) return send(res, 409, { ok: false, error: out.error || 'conflict' });
+      return send(res, 200, out);
     } catch (e) {
       return send(res, 502, { ok: false, error: 'store' });
     }
