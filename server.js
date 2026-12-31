@@ -12,7 +12,7 @@ const MANTLE_NS = process.env.MANTLE_NS || '';
 const ENTRY = process.env.MANTLE_ENTRY || 'board';
 const STORE_URL = 'https://mantledb.sh/v2/' + MANTLE_NS + '/' + ENTRY;
 
-const VERSION = 8;
+const VERSION = 9;
 const LB_CEIL = 5000000;
 const LB_TOP = 10;
 const MAX_ROWS = 200;
@@ -136,14 +136,20 @@ function mergeRows(list, alias) {
     const k = a.p ? 'p:' + a.p : 'n:' + canonName(a.n, alias);
     const g = groups[k];
     if (!g) {
-      groups[k] = { n: a.n, s: a.s, t: a.t || 0, r: a.r, p: a.p || '' };
+      groups[k] = { n: a.n, s: a.s, t: a.t || 0, r: a.r, p: a.p || '', nt: a.t || 0 };
       out.push(groups[k]);
       return;
     }
-    /* A row's name belongs to the score it holds: it only changes when that
-       player actually beats the score. A later run under a new name that does
-       not beat it must not relabel an older result. */
-    if (a.s > g.s) { g.s = a.s; g.r = a.r; g.n = a.n; g.t = a.t || 0; }
+    /* The score is always the best the player ever reached. */
+    if (a.s > g.s) { g.s = a.s; g.r = a.r; g.t = a.t || 0; }
+    /* The name is always the one the player uses now: the newest name wins,
+       even on a run that scored less, so a rename reaches the board on the same
+       row and without losing a point. A blank name (the default 'لاعب') never
+       erases a real one, so nobody can hide again after naming themselves. */
+    if ((a.t || 0) >= (g.nt || 0) && (keyOf(a.n) !== 'لاعب' || keyOf(g.n) === 'لاعب')) {
+      g.n = a.n;
+      g.nt = a.t || 0;
+    }
     if (!g.p && a.p) g.p = a.p;
   });
   return out.sort(function (x, y) { return y.s - x.s || (x.t || 0) - (y.t || 0); });
@@ -375,6 +381,19 @@ function chatAllowed(ip) {
   return true;
 }
 
+/* A rename is cheap but must not become a hammer: one call per name change
+   from a real page, a few while someone types. */
+const nameHits = new Map();
+function nameAllowed(ip) {
+  const now = Date.now();
+  const arr = (nameHits.get(ip) || []).filter(function (t) { return now - t < 3600 * 1000; });
+  if (arr.length >= 60) { nameHits.set(ip, arr); return false; }
+  arr.push(now);
+  nameHits.set(ip, arr);
+  if (nameHits.size > 5000) nameHits.clear();
+  return true;
+}
+
 const hits = new Map();
 function ipAllowed(ip) {
   const now = Date.now();
@@ -499,6 +518,45 @@ const server = http.createServer(async function (req, res) {
         return { rank: rank, total: trimmed.length };
       });
       return send(res, 200, { ok: true, rank: result.rank, total: result.total, r: row.r });
+    } catch (e) {
+      return send(res, 502, { ok: false, error: 'store' });
+    }
+  }
+
+  /* A player's own browser says what its name is now. The row that belongs to
+     that browser keeps its score, its time and its place; only the name moves,
+     so a rename never makes a second row and never costs a point. */
+  if (req.method === 'POST' && path === '/api/name') {
+    if (!MANTLE_KEY || !MANTLE_NS) return send(res, 503, { ok: false, error: 'not configured' });
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    let raw;
+    try { raw = await readBody(req); } catch (e) { return send(res, 413, { ok: false, error: 'too large' }); }
+    let body;
+    try { body = JSON.parse(raw); } catch (e) { return send(res, 400, { ok: false, error: 'bad json' }); }
+    if (!body || typeof body !== 'object') return send(res, 400, { ok: false, error: 'bad body' });
+    if (!verifyToken(body.sid)) return send(res, 401, { ok: false, error: 'no session' });
+    const pid = typeof body.p === 'string' && PID_RE.test(body.p) ? body.p : '';
+    if (!pid) return send(res, 400, { ok: false, error: 'no pid' });
+    const name = cleanName(body.n);
+    if (keyOf(name) === 'لاعب') return send(res, 400, { ok: false, error: 'placeholder name' });
+    if (!nameAllowed(ip)) return send(res, 429, { ok: false, error: 'too many' });
+
+    try {
+      const out = await serial(async function () {
+        const cur = await readBoard();
+        const rows = cur.rows.map(rowOf).filter(Boolean);
+        let changed = false;
+        rows.forEach(function (a) {
+          if (a.p === pid && keyOf(a.n) !== keyOf(name)) { a.n = name; changed = true; }
+        });
+        const after = mergeRows(rows, cur.al);
+        if (changed) {
+          await writeBoard({ v: 1, at: Date.now(), al: cur.al, fx: cur.fx, rows: after.slice(0, MAX_ROWS).map(packRow) });
+        }
+        const idx = after.findIndex(function (x) { return x.p === pid; });
+        return { changed: changed, name: name, rank: idx >= 0 ? idx + 1 : 0, total: after.length };
+      });
+      return send(res, 200, { ok: true, changed: out.changed, name: out.name, rank: out.rank, total: out.total });
     } catch (e) {
       return send(res, 502, { ok: false, error: 'store' });
     }
