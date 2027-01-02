@@ -4,6 +4,10 @@ name: keepalive
 # first visitor then waits up to a minute. This wakes it every five minutes so
 # the leaderboard and the chat are ready when someone opens the game.
 #
+# A cold instance often answers 502 for a while before it is ready, so one short
+# ping can fail even though the service is coming up. This retries for about
+# eight minutes and accepts any 2xx answer.
+#
 # GitHub can delay a scheduled run by a few minutes, so the cadence is tighter
 # than the 15-minute sleep window on purpose. Free for public repositories.
 
@@ -19,18 +23,18 @@ concurrency:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Wake the board service
         run: |
-          sleep $((RANDOM % 25))
-          for attempt in 1 2 3; do
-            code=$(curl -sS -m 55 -o /dev/null -w '%{http_code}' https://ftr-board.onrender.com/api/health || echo 000)
+          sleep $((RANDOM % 20))
+          for attempt in $(seq 1 6); do
+            code=$(curl -sS -m 60 -o /dev/null -w '%{http_code}' https://ftr-board.onrender.com/api/health || echo 000)
             echo "attempt ${attempt}: HTTP ${code}"
-            if [ "${code}" = "200" ]; then
-              exit 0
-            fi
-            sleep 10
+            case "${code}" in
+              2*) exit 0 ;;
+            esac
+            sleep 20
           done
-          echo "the board service did not answer"
+          echo "the board service did not answer after 6 attempts"
           exit 1
